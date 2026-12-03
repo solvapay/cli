@@ -34,6 +34,28 @@ export const DEFAULT_MODELS = {
 } as const;
 
 /**
+ * Regions a launch can be pinned to with `--region`, and the model it uses
+ * there when `--model` is not given. Opper marks a model hosted in a region by
+ * a `-<region>` suffix (`vertexai/claude-sonnet-5-5-eu`) or a `:<region>` tag
+ * on the provider (`azure:eu/gpt-6.1-terra`). Choosing the model here is a
+ * convenience: the API the key is checked against is what enforces the region.
+ */
+export const REGION_DEFAULT_MODELS = {
+  eu: "vertexai/claude-sonnet-5-5-eu",
+} as const;
+
+export type LaunchRegion = keyof typeof REGION_DEFAULT_MODELS;
+
+export function isLaunchRegion(value: string): value is LaunchRegion {
+  return Object.hasOwn(REGION_DEFAULT_MODELS, value);
+}
+
+/** Whether Opper's name for a model says it is hosted in `region`. */
+export function isRegionModel(modelId: string, region: LaunchRegion): boolean {
+  return modelId.endsWith(`-${region}`) || new RegExp(`^[a-z0-9-]+:${region}[:/]`).test(modelId);
+}
+
+/**
  * The set of models we expose by default in adapter pickers (Pi, OpenClaw,
  * Codex). Claude Desktop derives its restricted list below; Claude Code and
  * OpenCode pull their lists from elsewhere (the gateway's /v1/models endpoint

@@ -89,6 +89,24 @@ describe("launchCommand", () => {
     expect(loginMock).not.toHaveBeenCalled(); expect(adapter.spawn).not.toHaveBeenCalled();
   });
 
+  it("pins --region eu to the region's default model, and passes an EU --model as it is", async () => {
+    await setSlot("default", { apiKey: "synthetic" });
+    adapter.detect.mockResolvedValue({ installed: true }); adapter.spawn.mockResolvedValue(0);
+    await launchCommand({ agent: "hermes", key: "default", region: "eu" });
+    expect(adapter.spawn.mock.calls[0]![1]).toMatchObject({ model: "vertexai/claude-sonnet-5-5-eu", modelOverride: "vertexai/claude-sonnet-5-5-eu" });
+    await launchCommand({ agent: "hermes", key: "default", region: "eu", model: "azure:eu/gpt-6.1-terra" });
+    expect(adapter.spawn.mock.calls[1]![1]).toMatchObject({ model: "azure:eu/gpt-6.1-terra" });
+  });
+
+  it.each([
+    [{ region: "us" }, /--region accepts eu/],
+    [{ region: "eu", model: "claude-sonnet-5" }, /--model claude-sonnet-5 is not hosted in the EU region/],
+    [{ region: "eu", model: "L3.1-70B-Euryale" }, /is not hosted in the EU region/],
+  ])("refuses %o before login or launch", async (opts, message) => {
+    await expect(launchCommand({ agent: "hermes", key: "missing", ...opts })).rejects.toThrow(message);
+    expect(loginMock).not.toHaveBeenCalled(); expect(adapter.spawn).not.toHaveBeenCalled();
+  });
+
   it("keeps desktop launches direct unless --proxy is explicit", async () => {
     await setSlot("default", { apiKey: "real-key" });
     adapter.detect.mockResolvedValue({ installed: true }); adapter.spawn.mockResolvedValue(0);
