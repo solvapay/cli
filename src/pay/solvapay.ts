@@ -4,20 +4,25 @@
  * no Opper login and no Opper billing. The key is minted by SolvaPay once the
  * agent's owner approves a connect request (a device-code style flow: a link
  * to open on any device, a passkey, a monthly budget), then kept on this
- * machine at `~/.solvapay/agents/<providerRef>.json` (mode 600), one per
- * merchant, where `npx solvapay launch` keeps it too.
+ * machine at `~/.solvapay/agents/<providerRef>.<agent>.json` (mode 600): one
+ * per merchant and agent, because the owner approves a named agent with its
+ * own budget. A key approved for Claude Code is not Hermes's to spend, so
+ * launching Hermes asks for its own approval and shows as its own agent in the
+ * owner's account. (`npx solvapay launch` keeps one key per merchant, in
+ * `<providerRef>.json`; that file is left alone and not read here.)
  *
  * The merchant is Opper as listed in SolvaPay's catalog: by its launch name
  * (`opper`) or its `prov_…` reference. Opper's API has to accept agent keys as
  * bearer tokens on `/v3/compat` and `/v3/session`, decided and settled per
  * call by SolvaPay; a host that does not answers 401.
  */
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { OpperError } from "../errors.js";
 import { brand } from "../ui/colors.js";
+import { plainConnectUi, terminalConnectUi, tone, type ConnectUi } from "./ui.js";
 
 export const SOLVAPAY_API = "https://api.solvapay.com/v1";
 export const DEFAULT_MERCHANT = "opper";
@@ -29,10 +34,31 @@ export interface SavedAgentKey {
   providerRef: string;
   merchantName: string;
   agentRef: string;
+  /** The agent the owner approved the key for, as SolvaPay names clients (`hermes`, `claude`). */
+  client: string;
   /** The SolvaPay API the key was issued by. */
   api: string;
   agentKey: string;
   savedAt: string;
+}
+
+/** The merchant as SolvaPay's catalog lists it: what a launcher needs to reach its model API. */
+export interface Merchant {
+  providerRef: string;
+  merchantName?: string;
+  /** The merchant's Anthropic-compatible model API, e.g. `https://api.example/v3/compat`. */
+  anthropicBaseUrl?: string;
+  defaultModel?: string;
+}
+
+/** The key a launch pays with, and where the catalog says to spend it. */
+export interface Wallet extends SavedAgentKey {
+  /** The owner approved it during this launch, rather than on an earlier one. */
+  fresh: boolean;
+  /** The origin of the merchant's model API, from its catalog listing. */
+  apiBaseUrl?: string;
+  /** The model the merchant lists as its default. */
+  defaultModel?: string;
 }
 
 export interface SolvapayDeps {
@@ -43,20 +69,24 @@ export interface SolvapayDeps {
   env?: Record<string, string | undefined>;
 }
 
-/** `SOLVAPAY_HOME`, or `~/.solvapay`: shared with `npx solvapay launch`, so a key connects once. */
+/** `SOLVAPAY_HOME`, or `~/.solvapay`: the directory `npx solvapay launch` keeps its keys in too. */
 export function solvapayHome(env: Record<string, string | undefined> = process.env): string {
   return env.SOLVAPAY_HOME || join(homedir(), ".solvapay");
 }
 
-export function keyPath(home: string, providerRef: string): string {
+/** Where the key one agent holds for one merchant is kept. */
+export function keyPath(home: string, providerRef: string, client: string): string {
   if (!/^[A-Za-z0-9_-]+$/.test(providerRef)) {
     throw new OpperError("INVALID_ARGUMENT", `Not a merchant reference: ${providerRef}`);
   }
-  return join(home, "agents", `${providerRef}.json`);
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(client)) {
+    throw new OpperError("INVALID_ARGUMENT", `Not an agent name: ${client}`);
+  }
+  return join(home, "agents", `${providerRef}.${client}.json`);
 }
 
-export async function readKey(home: string, providerRef: string): Promise<SavedAgentKey | null> {
-  const path = keyPath(home, providerRef);
+export async function readKey(home: string, providerRef: string, client: string): Promise<SavedAgentKey | null> {
+  const path = keyPath(home, providerRef, client);
   if (!existsSync(path)) return null;
   const saved = JSON.parse(await readFile(path, "utf8")) as Partial<SavedAgentKey>;
   if (typeof saved.agentKey !== "string" || !saved.agentKey) {
@@ -66,12 +96,17 @@ export async function readKey(home: string, providerRef: string): Promise<SavedA
 }
 
 async function saveKey(home: string, saved: SavedAgentKey): Promise<string> {
-  const path = keyPath(home, saved.providerRef);
+  const path = keyPath(home, saved.providerRef, saved.client);
   await mkdir(join(path, ".."), { recursive: true, mode: 0o700 });
   await writeFile(path, `${JSON.stringify(saved, null, 2)}\n`, { mode: 0o600 });
   // `mode` only applies when the file is created.
   await chmod(path, 0o600);
   return path;
+}
+
+/** Drops the key this machine holds for one agent at a merchant, e.g. once its owner has revoked it. */
+export async function forgetKey(home: string, providerRef: string, client: string): Promise<void> {
+  await rm(keyPath(home, providerRef, client), { force: true });
 }
 
 interface ApiError extends Error {
@@ -119,10 +154,27 @@ async function call<T>(
 /** The merchant's `prov_…` reference: given, or looked up by its launch name in SolvaPay's catalog. */
 export async function resolveMerchant(fetchImpl: typeof fetch, api: string, merchant: string): Promise<string> {
   if (PROVIDER_REF.test(merchant)) return merchant;
+  return (await lookupMerchant(fetchImpl, api, merchant)).providerRef;
+}
+
+/**
+ * The merchant's catalog listing, by launch name or `prov_…` reference. A
+ * reference is taken as given even when its listing cannot be read: the
+ * listing only adds where its model API is.
+ */
+export async function lookupMerchant(fetchImpl: typeof fetch, api: string, merchant: string): Promise<Merchant> {
+  if (PROVIDER_REF.test(merchant)) {
+    try {
+      const listing = await call<Partial<Merchant>>(fetchImpl, api, `/catalog/listings/${merchant}`);
+      return { ...pickListing(listing), providerRef: merchant };
+    } catch {
+      return { providerRef: merchant };
+    }
+  }
   const handle = merchant.trim().toLowerCase();
   try {
-    const found = await call<{ providerRef: string }>(fetchImpl, api, `/catalog/merchants/${encodeURIComponent(handle)}`);
-    return found.providerRef;
+    const found = await call<Merchant>(fetchImpl, api, `/catalog/merchants/${encodeURIComponent(handle)}`);
+    return { ...pickListing(found), providerRef: found.providerRef };
   } catch (err) {
     if ((err as ApiError).status === 404) {
       throw new OpperError(
@@ -135,6 +187,28 @@ export async function resolveMerchant(fetchImpl: typeof fetch, api: string, merc
   }
 }
 
+function pickListing(listing: Partial<Merchant>): Omit<Merchant, "providerRef"> {
+  const text = (value: unknown): string | undefined => (typeof value === "string" && value ? value : undefined);
+  const merchantName = text(listing.merchantName);
+  const anthropicBaseUrl = text(listing.anthropicBaseUrl);
+  const defaultModel = text(listing.defaultModel);
+  return {
+    ...(merchantName ? { merchantName } : {}),
+    ...(anthropicBaseUrl ? { anthropicBaseUrl } : {}),
+    ...(defaultModel ? { defaultModel } : {}),
+  };
+}
+
+/** `https://host` of the merchant's model API: Opper's routes (`/v3/session/…`, `/v3/compat`) hang off it. */
+function apiOrigin(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
+
 interface ConnectRequest {
   userCode: string;
   pollSecret: string;
@@ -143,7 +217,7 @@ interface ConnectRequest {
 }
 
 interface Claim {
-  status: "pending" | "approved" | "denied" | "expired";
+  status: "pending" | "approved" | "denied" | "expired" | "claimed";
   retryAfterSeconds?: number;
   agentKey?: string;
   agentRef?: string;
@@ -158,6 +232,8 @@ export interface ResolveKeyOptions extends SolvapayDeps {
   client: string;
   /** What the owner sees the agent called in the approval. */
   agentName: string;
+  /** How the connect step is shown. Default: drawn on a terminal, plain lines through `say` anywhere else. */
+  ui?: ConnectUi;
 }
 
 /**
@@ -166,49 +242,64 @@ export interface ResolveKeyOptions extends SolvapayDeps {
  * approval, which can take as long as the owner takes (the request expires
  * after about ten minutes).
  */
-export async function resolveAgentKey(opts: ResolveKeyOptions): Promise<SavedAgentKey> {
+export async function resolveAgentKey(opts: ResolveKeyOptions): Promise<Wallet> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const say = opts.say ?? ((text: string) => process.stderr.write(`${text}\n`));
   const env = opts.env ?? process.env;
   const api = opts.api ?? env.SOLVAPAY_API ?? SOLVAPAY_API;
   const home = solvapayHome(env);
 
-  const providerRef = await resolveMerchant(fetchImpl, api, opts.merchant);
-  const saved = await readKey(home, providerRef);
-  if (saved) return saved;
+  const merchant = await lookupMerchant(fetchImpl, api, opts.merchant);
+  const { providerRef } = merchant;
+  const apiBaseUrl = apiOrigin(merchant.anthropicBaseUrl);
+  const where = {
+    ...(apiBaseUrl ? { apiBaseUrl } : {}),
+    ...(merchant.defaultModel ? { defaultModel: merchant.defaultModel } : {}),
+  };
+  const saved = await readKey(home, providerRef, opts.client);
+  if (saved) return { ...saved, ...where, fresh: false };
 
   const opened = await call<ConnectRequest>(fetchImpl, api, "/agent/connect-requests", {
     method: "POST",
     body: JSON.stringify({ providerRef, name: opts.agentName, client: opts.client }),
   });
-  say(
-    [
-      brand.accent("Pay with SolvaPay"),
-      `  No agent key for ${providerRef} on this machine yet. Approve this connection on your phone or in a browser:`,
-      `  ${opened.verificationUrl}`,
-      brand.dim(`  (code ${opened.userCode}, valid until ${opened.expiresAt})`),
-      brand.dim("  You sign in to SolvaPay, set a monthly budget and approve with a passkey. Nothing is charged before you approve."),
-      "  Waiting for your approval…",
-    ].join("\n"),
-  );
-
+  // Drawn on a terminal; plain lines for a pipe, a log, or a caller that takes them itself.
+  const ui =
+    opts.ui ??
+    (opts.say || !process.stderr.isTTY
+      ? plainConnectUi(opts.say ?? ((text: string) => process.stderr.write(`${text}\n`)))
+      : terminalConnectUi());
   const expires = Date.parse(opened.expiresAt);
   const deadline = Number.isFinite(expires) ? expires : Date.now() + 600_000;
   let answer: Claim;
-  for (;;) {
-    answer = await call<Claim>(fetchImpl, api, "/agent/connect-requests/claims", {
-      method: "POST",
-      body: JSON.stringify({ pollSecret: opened.pollSecret }),
+  try {
+    ui.prompt({
+      agentName: opts.agentName,
+      merchantName: merchant.merchantName ?? providerRef,
+      verificationUrl: opened.verificationUrl,
+      userCode: opened.userCode,
+      expiresAt: opened.expiresAt,
     });
-    if (answer.status !== "pending" || Date.now() >= deadline) break;
-    await sleep((answer.retryAfterSeconds ?? 2) * 1000);
+    for (;;) {
+      answer = await call<Claim>(fetchImpl, api, "/agent/connect-requests/claims", {
+        method: "POST",
+        body: JSON.stringify({ pollSecret: opened.pollSecret }),
+      });
+      if (answer.status !== "pending" || Date.now() >= deadline) break;
+      await Promise.race([sleep((answer.retryAfterSeconds ?? 2) * 1000), ui.cancelled]);
+      if (ui.wasCancelled) {
+        throw new OpperError("USER_CANCELLED", "Cancelled before the connection was approved, so nothing was started.");
+      }
+    }
+  } finally {
+    ui.close();
   }
   if (answer.status !== "approved" || !answer.agentKey || !answer.agentRef) {
     const why: Record<string, string> = {
       pending: "The connection was not approved in time.",
       denied: "You turned this connection down, so nothing was started.",
       expired: "The connection expired before it was approved.",
+      claimed: "This connection's key was already handed out to another launch.",
     };
     throw new OpperError(
       "USER_CANCELLED",
@@ -218,15 +309,16 @@ export async function resolveAgentKey(opts: ResolveKeyOptions): Promise<SavedAge
   }
   const key: SavedAgentKey = {
     providerRef,
-    merchantName: answer.merchantName ?? providerRef,
+    merchantName: answer.merchantName ?? merchant.merchantName ?? providerRef,
     agentRef: answer.agentRef,
+    client: opts.client,
     api,
     agentKey: answer.agentKey,
     savedAt: new Date().toISOString(),
   };
   const path = await saveKey(home, key);
-  say(`Connected to ${key.merchantName} as agent ${key.agentRef}. The key is saved in ${path}.`);
-  return key;
+  ui.approved({ agentName: opts.agentName, merchantName: key.merchantName, agentRef: key.agentRef, keyPath: path });
+  return { ...key, ...where, fresh: true };
 }
 
 export interface Spend {
@@ -260,7 +352,7 @@ export async function spendSince(
     throw new OpperError(
       "AUTH_REQUIRED",
       `SolvaPay refused this machine's agent key (401: ${text.slice(0, 300)}).`,
-      `Its owner may have revoked it in their SolvaPay account. To connect a new one, remove ${keyPath(home, saved.providerRef)} and launch again.`,
+      `Its owner may have revoked it in their SolvaPay account. To connect a new one, remove ${keyPath(home, saved.providerRef, saved.client)} and launch again.`,
     );
   }
   if (!response.ok) throw new OpperError("API_ERROR", `GET /agent/spend answered ${response.status}: ${text.slice(0, 300)}`);
@@ -285,16 +377,37 @@ export async function settledSpend(
   return spend;
 }
 
-export function formatSolvapaySummary(opts: { durationMs: number; spend: Spend; merchantName: string }): string {
+/**
+ * `$0.0617` for dollars, `0.0617 EUR` for anything else. SolvaPay settles to
+ * eight decimals; four read as a price, and a spend too small for four keeps
+ * the digits that show it was not nothing.
+ */
+export function money(amount: { amount: string; currency: string }): string {
+  const value = Number(amount.amount);
+  let figure = amount.amount;
+  if (Number.isFinite(value)) {
+    figure = value.toFixed(4);
+    if (value > 0 && Number(figure) === 0) figure = value.toFixed(8).replace(/0+$/, "");
+  }
+  return amount.currency === "USD" ? `$${figure}` : `${figure} ${amount.currency}`;
+}
+
+export function formatSolvapaySummary(opts: {
+  durationMs: number;
+  spend: Spend;
+  merchantName: string;
+  model?: string | undefined;
+}): string {
   const { spend } = opts;
   const totalSec = Math.round(opts.durationMs / 1000);
   const duration = totalSec < 60 ? `${totalSec}s` : `${Math.floor(totalSec / 60)}m ${totalSec % 60}s`;
   const label = (text: string) => brand.dim(text.padEnd(10));
   const lines = ["", brand.accent("Session summary")];
   lines.push(`  ${label("Duration")}${duration}`);
-  lines.push(`  ${label("Paid via")}SolvaPay, agent ${spend.agentRef} at ${opts.merchantName}`);
+  if (opts.model) lines.push(`  ${label("Model")}${opts.model}`);
   lines.push(`  ${label("Calls")}${spend.calls.toLocaleString()}`);
-  lines.push(`  ${label("Cost")}${spend.spent.amount} ${spend.spent.currency}`);
+  lines.push(`  ${label("Cost")}${brand.bold(money(spend.spent))}`);
+  lines.push(`  ${label("Paid via")}${tone.mark("◆")} SolvaPay ${brand.dim(`· agent ${spend.agentRef} at ${opts.merchantName}`)}`);
   if (spend.inFlight > 0) {
     lines.push(brand.dim(`  ${spend.inFlight} more not settled yet, so not in this total.`));
   }

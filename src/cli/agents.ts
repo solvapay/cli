@@ -88,7 +88,7 @@ const register: RegisterFn = (program, ctx) => {
     .option(
       "--pay-with <wallet>",
       "pay for this launch from a wallet that holds an agent key for Opper (solvapay): no Opper login or billing. " +
-        "The first launch shows a link where the key's owner approves a monthly budget.",
+        "The first launch shows a link where the key's owner approves a monthly budget. Default: OPPER_PAY_WITH.",
     )
     .option(
       "--merchant <name>",

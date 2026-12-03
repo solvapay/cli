@@ -127,6 +127,71 @@ describe("hermes adapter — spawn (real ~/.hermes, transient)", () => {
     expect(env.OPPER_API_KEY).toBe("op_live_test");
   });
 
+  describe("Hermes's background gateway", () => {
+    const pidFile = (): string => join(sandbox, ".hermes", "gateway.pid");
+    /** A gateway that is running: this test process stands in for it. */
+    function runningGateway(argv: string[]): void {
+      mkdirSync(join(sandbox, ".hermes"), { recursive: true });
+      writeFileSync(pidFile(), JSON.stringify({ pid: process.pid, kind: "hermes-gateway", argv }));
+    }
+    const calls = (): string[] => runMock.mock.calls.map((c) => (c[1] as string[]).join(" "));
+
+    it("stops the one Hermes started for itself before the launch, so it cannot answer on the last launch's key", async () => {
+      runningGateway(["main.py", "gateway", "run", "--quiet", "--idle-exit"]);
+      runMock.mockImplementation((_cmd: string, args: string[]) => {
+        if (args.join(" ") === "gateway stop") rmSync(pidFile(), { force: true });
+        return { code: 0, stdout: "", stderr: "" };
+      });
+      await hermes.spawn!(["chat"], ROUTING);
+      expect(calls()).toEqual(["gateway stop", "chat"]);
+      const [, , stopOpts] = runMock.mock.calls[0]!;
+      expect((stopOpts as { env: Record<string, string> }).env.HERMES_HOME).toBe(join(sandbox, ".hermes"));
+    });
+
+    it("stops the gateway this launch started when the session ends, so its key does not outlive it", async () => {
+      runMock.mockImplementation((_cmd: string, args: string[]) => {
+        if (args.join(" ") === "gateway stop") rmSync(pidFile(), { force: true });
+        // Hermes starts its gateway during the session.
+        else runningGateway(["main.py", "gateway", "run", "--quiet", "--idle-exit"]);
+        return { code: 0, stdout: "", stderr: "" };
+      });
+      await hermes.spawn!([], ROUTING);
+      expect(calls()).toEqual(["", "gateway stop"]);
+      expect(existsSync(pidFile())).toBe(false);
+    });
+
+    it("leaves a gateway the user runs as a service alone", async () => {
+      runningGateway(["main.py", "gateway", "run"]);
+      runMock.mockReturnValue({ code: 0, stdout: "", stderr: "" });
+      await hermes.spawn!([], ROUTING);
+      expect(calls()).toEqual([""]);
+    });
+
+    it("ignores a pid file whose process is gone, or that is not one", async () => {
+      mkdirSync(join(sandbox, ".hermes"), { recursive: true });
+      writeFileSync(pidFile(), JSON.stringify({ pid: 2 ** 22 + 12345, argv: ["--idle-exit"] }));
+      runMock.mockReturnValue({ code: 0, stdout: "", stderr: "" });
+      await hermes.spawn!([], ROUTING);
+      writeFileSync(pidFile(), "12345");
+      await hermes.spawn!([], ROUTING);
+      expect(calls()).toEqual(["", ""]);
+    });
+
+    it("says so and launches anyway when Hermes will not stop it for another live session", async () => {
+      runningGateway(["main.py", "gateway", "run", "--quiet", "--idle-exit"]);
+      runMock.mockImplementation((_cmd: string, args: string[]) =>
+        args.join(" ") === "gateway stop" ? { code: 1, stdout: "", stderr: "live sessions" } : { code: 0, stdout: "", stderr: "" },
+      );
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      const code = await hermes.spawn!([], ROUTING);
+      const written = stderr.mock.calls.map((c) => String(c[0])).join("");
+      stderr.mockRestore();
+      expect(code).toBe(0);
+      expect(written).toContain("another Hermes session is still running");
+      expect(calls()).toEqual(["gateway stop", "", "gateway stop"]);
+    });
+  });
+
   it("leaves nothing behind when there was no prior config (one-off launch)", async () => {
     runMock.mockReturnValue({ code: 0, stdout: "", stderr: "" });
     expect(existsSync(configPath())).toBe(false);

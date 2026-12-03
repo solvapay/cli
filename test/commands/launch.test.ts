@@ -41,9 +41,11 @@ vi.mock("../../src/api/client.js", () => ({
 const resolveAgentKeyMock = vi.fn();
 const spendSinceMock = vi.fn();
 const settledSpendMock = vi.fn();
+const forgetKeyMock = vi.fn();
 vi.mock("../../src/pay/solvapay.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../src/pay/solvapay.js")>(),
   resolveAgentKey: resolveAgentKeyMock,
+  forgetKey: forgetKeyMock,
   spendSince: spendSinceMock,
   settledSpend: settledSpendMock,
 }));
@@ -446,14 +448,17 @@ describe("launchCommand", () => {
 });
 
 describe("launchCommand --pay-with solvapay", () => {
-  const wallet = { providerRef: "prov_E4YWS8H8", merchantName: "Opper", agentRef: "agt_1", api: "https://solvapay.test/v1", agentKey: "agk_secret", savedAt: "" };
+  const wallet = { providerRef: "prov_E4YWS8H8", merchantName: "Opper", agentRef: "agt_1", client: "hermes", api: "https://solvapay.test/v1", agentKey: "agk_secret", savedAt: "" };
   const spend = { calls: 2, spent: { amount: "0.0118", currency: "USD" }, agentRef: "agt_1", inFlight: 0 };
 
   beforeEach(() => {
     resolveAgentKeyMock.mockReset().mockResolvedValue(wallet);
     spendSinceMock.mockReset().mockResolvedValue({ ...spend, calls: 0 });
     settledSpendMock.mockReset().mockResolvedValue(spend);
+    forgetKeyMock.mockReset().mockResolvedValue(undefined);
     delete process.env.OPPER_BASE_URL;
+    delete process.env.OPPER_PAY_WITH;
+    delete process.env.OPPER_PAY_MERCHANT;
     adapter.detect.mockReset().mockResolvedValue({ installed: true });
     adapter.spawn.mockReset().mockResolvedValue(0);
     loginMock.mockReset();
@@ -496,8 +501,72 @@ describe("launchCommand --pay-with solvapay", () => {
     expect(settledSpendMock).toHaveBeenCalledOnce();
     const written = stderr.mock.calls.map((c) => String(c[0])).join("");
     stderr.mockRestore();
-    expect(written).toContain("SolvaPay, agent agt_1 at Opper");
-    expect(written).toContain("0.0118 USD");
+    const plain = written.replace(/\x1b\[[0-9;]*m/g, "");
+    expect(plain).toContain("SolvaPay · agent agt_1 at Opper");
+    expect(plain).toContain("$0.0118");
+  });
+
+  it("pays with SolvaPay with no flag at all when OPPER_PAY_WITH says so", async () => {
+    process.env.OPPER_PAY_WITH = "solvapay";
+    process.env.OPPER_PAY_MERCHANT = "prov_E4YWS8H8";
+    expect(await launchCommand({ agent: "hermes", key: "default" })).toBe(0);
+    expect(loginMock).not.toHaveBeenCalled();
+    expect(resolveAgentKeyMock.mock.calls[0]![0]).toMatchObject({ merchant: "prov_E4YWS8H8", client: "hermes" });
+    expect(adapter.spawn.mock.calls[0]![1]).toMatchObject({ apiKey: "agk_secret" });
+  });
+
+  it("leaves a launch on an Opper project alone when OPPER_PAY_WITH is only the default", async () => {
+    process.env.OPPER_PAY_WITH = "solvapay";
+    // It takes the Opper account's road instead, which here ends at a login that stores nothing.
+    await expect(
+      launchCommand({ agent: "hermes", key: "default", projectUuid: "11111111-1111-4111-8111-111111111111" }),
+    ).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
+    expect(loginMock).toHaveBeenCalledOnce();
+    expect(resolveAgentKeyMock).not.toHaveBeenCalled();
+  });
+
+  it("sends the key to the merchant's API and runs its default model, as the catalog lists them", async () => {
+    resolveAgentKeyMock.mockResolvedValue({ ...wallet, fresh: false, apiBaseUrl: "https://opper-api.test", defaultModel: "claude-haiku-4-5" });
+    await launchCommand({ agent: "hermes", key: "default", payWith: "solvapay" });
+    const routing = adapter.spawn.mock.calls[0]![1];
+    expect(routing.baseUrl).toMatch(/^https:\/\/opper-api\.test\/v3\/session\/sess_/);
+    expect(routing).toMatchObject({ model: "claude-haiku-4-5", modelOverride: "claude-haiku-4-5" });
+
+    // --model and OPPER_BASE_URL still win over the catalog.
+    process.env.OPPER_BASE_URL = "http://127.0.0.1:3040";
+    await launchCommand({ agent: "hermes", key: "default", payWith: "solvapay", model: "gpt-5.5" });
+    const given = adapter.spawn.mock.calls[1]![1];
+    expect(given.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:3040\/v3\/session\//);
+    expect(given).toMatchObject({ model: "gpt-5.5", modelOverride: "gpt-5.5" });
+  });
+
+  it("does not ask for an approval when the agent is not installed", async () => {
+    adapter.detect.mockResolvedValue({ installed: false });
+    await expect(launchCommand({ agent: "hermes", key: "default", payWith: "solvapay" })).rejects.toMatchObject({ code: "AGENT_NOT_FOUND" });
+    expect(resolveAgentKeyMock).not.toHaveBeenCalled();
+  });
+
+  it("connects anew at a terminal when the saved key was revoked", async () => {
+    const { OpperError } = await import("../../src/errors.js");
+    resolveAgentKeyMock
+      .mockResolvedValueOnce({ ...wallet, fresh: false })
+      .mockResolvedValueOnce({ ...wallet, agentKey: "agk_new", fresh: true });
+    spendSinceMock
+      .mockRejectedValueOnce(new OpperError("AUTH_REQUIRED", "SolvaPay refused this machine's agent key (401)."))
+      .mockResolvedValue({ ...spend, calls: 0 });
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const tty = Object.getOwnPropertyDescriptor(process.stderr, "isTTY");
+    Object.defineProperty(process.stderr, "isTTY", { value: true, configurable: true });
+    try {
+      await launchCommand({ agent: "hermes", key: "default", payWith: "solvapay" });
+    } finally {
+      if (tty) Object.defineProperty(process.stderr, "isTTY", tty);
+      else delete (process.stderr as { isTTY?: boolean }).isTTY;
+      stderr.mockRestore();
+    }
+    expect(forgetKeyMock).toHaveBeenCalledExactlyOnceWith(expect.any(String), "prov_E4YWS8H8", "hermes");
+    expect(resolveAgentKeyMock).toHaveBeenCalledTimes(2);
+    expect(adapter.spawn.mock.calls[0]![1]).toMatchObject({ apiKey: "agk_new" });
   });
 
   it.each([

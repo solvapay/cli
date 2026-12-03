@@ -130,14 +130,18 @@ opper launch claude --resume
 
 ### Pay with SolvaPay (no Opper account)
 
-`opper launch <agent> --pay-with solvapay` pays for the launch with a [SolvaPay](https://solvapay.com) agent key instead of an Opper key: no `opper login`, no Opper billing. The first launch prints a link; the key's owner opens it on any device, sets a monthly budget for this agent and approves with a passkey. The key is then kept at `~/.solvapay/agents/<providerRef>.json` (mode 600, the same place `npx solvapay launch` keeps it) and later launches start straight away. Every model call is decided and settled per call by SolvaPay, against the owner's budget, with the owner asked past it; the exit summary reads the session's spend from SolvaPay.
+`opper launch <agent> --pay-with solvapay` pays for the launch with a [SolvaPay](https://solvapay.com) agent key instead of an Opper key: no `opper login`, no Opper billing. The first launch prints a link; the key's owner opens it on any device, sets a monthly budget for this agent and approves with a passkey. The key is then kept at `~/.solvapay/agents/<providerRef>.<agent>.json` (mode 600) and later launches of that agent start straight away. Each agent has its own key: launching Hermes after Claude Code asks for Hermes's own approval, and it shows as its own agent, with its own budget, in the owner's account. Every model call is decided and settled per call by SolvaPay, against the owner's budget, with the owner asked past it; the exit summary reads the session's spend from SolvaPay.
 
 ```bash
 opper launch hermes --pay-with solvapay                       # Opper as listed in SolvaPay's catalog
 opper launch claude --pay-with solvapay --merchant prov_…     # the merchant by its reference
 ```
 
-The key is sent as the bearer token on `/v3/session/<id>` (or `OPPER_BASE_URL`), so the API host has to accept SolvaPay agent keys. `--pay-with` cannot be combined with `--proxy` or `--project-uuid`: the key is the credential. `SOLVAPAY_API` points the connect step at another SolvaPay environment; `SOLVAPAY_HOME` moves the key store.
+On a terminal the first launch shows the link as a QR code too, so the owner can approve on the phone that holds their passkey; Enter opens the link in a browser and Ctrl+C gives up. A key the owner has since revoked is noticed before the agent starts, and a new approval is asked for there and then.
+
+The key is sent as the bearer token on `/v3/session/<id>` of the model API the merchant's catalog listing names (`OPPER_BASE_URL` overrides it; without either, Opper's production host), so that host has to accept SolvaPay agent keys. The listing's default model is used unless `--model` is given. `--pay-with` cannot be combined with `--proxy` or `--project-uuid`: the key is the credential. `SOLVAPAY_API` points the connect step at another SolvaPay environment; `SOLVAPAY_HOME` moves the key store.
+
+`OPPER_PAY_WITH=solvapay` makes that the default, so a plain `opper launch hermes` pays with SolvaPay; `OPPER_PAY_MERCHANT` is the default for `--merchant`.
 
 | Agent | Slug | How Opper plugs in |
 |-------|------|--------------------|

@@ -175,6 +175,49 @@ async function installPlugin(home: string): Promise<() => Promise<void>> {
   };
 }
 
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Hermes answers from a background process (its "gateway") that it starts on
+ * demand and keeps for ten idle minutes. That process holds the environment
+ * of the launch that started it, the key in `OPPER_API_KEY` included, while it
+ * reads `config.yaml` afresh: a launch that finds one running would send the
+ * previous launch's key to this launch's host, which answers 401 (or worse,
+ * hands a key to a host it was never meant for).
+ *
+ * So the one Hermes started for itself (`--idle-exit`) is stopped around a
+ * launch, never a gateway the user installed as a service. Hermes's own
+ * `gateway stop` does it, and refuses while another session has live work:
+ * that session is left alone and reported as "busy".
+ */
+async function stopAutoStartedGateway(home: string): Promise<"none" | "stopped" | "busy"> {
+  const pidFile = join(home, "gateway.pid");
+  let info: { pid?: unknown; argv?: unknown };
+  try {
+    info = JSON.parse(await readFile(pidFile, "utf8")) as { pid?: unknown; argv?: unknown };
+  } catch {
+    return "none";
+  }
+  const pid = typeof info.pid === "number" ? info.pid : undefined;
+  const autoStarted = Array.isArray(info.argv) && info.argv.includes("--idle-exit");
+  if (pid === undefined || !autoStarted || !isAlive(pid)) return "none";
+
+  const stop = run("hermes", ["gateway", "stop"], { env: { ...process.env, HERMES_HOME: home }, timeout: 15_000 });
+  if (stop.code !== 0) return "busy";
+  // The stop returns before the process is gone; a Hermes started now would still find it.
+  for (let waited = 0; waited < 3000 && existsSync(pidFile) && isAlive(pid); waited += 100) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return existsSync(pidFile) && isAlive(pid) ? "busy" : "stopped";
+}
+
 async function spawn(args: string[], routing: OpperRouting): Promise<number> {
   const home = hermesHome();
   const path = hermesConfigPath();
@@ -191,6 +234,12 @@ async function spawn(args: string[], routing: OpperRouting): Promise<number> {
   const restorePlugin = await installPlugin(home);
 
   try {
+    if ((await stopAutoStartedGateway(home)) === "busy") {
+      process.stderr.write(
+        "opper: another Hermes session is still running, on the key it was started with. " +
+          "If this launch is refused with a 401, close that session and launch again.\n",
+      );
+    }
     await writeOpperConfig(routing);
     const result = run("hermes", args, {
       inherit: true,
@@ -203,6 +252,8 @@ async function spawn(args: string[], routing: OpperRouting): Promise<number> {
     });
     return result.code;
   } finally {
+    // Nothing of this launch stays running: its gateway holds this launch's key.
+    await stopAutoStartedGateway(home).catch(() => "none");
     try {
       if (configExisted && snapshot) await restoreSnapshot(snapshot, path);
       else await rm(path, { force: true });
