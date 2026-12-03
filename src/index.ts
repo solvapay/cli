@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { OpperError, EXIT_CODES } from "./errors.js";
 import { printError } from "./ui/print.js";
 import { menuCommand } from "./commands/menu.js";
@@ -18,10 +17,10 @@ import registerMcp from "./cli/mcp.js";
 import registerProxy from "./cli/proxy.js";
 import { addGroupedHelpText } from "./cli/help.js";
 import { checkForUpdate } from "./util/update-check.js";
+import { packageRoot } from "./util/assets.js";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(
-  readFileSync(resolve(__dirname, "..", "package.json"), "utf8"),
+  readFileSync(resolve(packageRoot(), "package.json"), "utf8"),
 ) as { name: string; version: string };
 
 // Inline npm version check with a 1h cache. Awaited so the cache write and

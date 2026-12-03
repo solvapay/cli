@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { WORDMARK } from "./brand.js";
 import { CSS } from "./theme.js";
+import { assetPath } from "../util/assets.js";
 
-const FONT = readFileSync(new URL("../../data/desktop/inter-latin.woff2", import.meta.url));
+const FONT = readFileSync(assetPath("desktop/inter-latin.woff2"));
 
 export interface DashboardState {
   sessions: Array<{id: string; name: string; project: string; archivedAt?: string}>;

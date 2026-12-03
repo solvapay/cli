@@ -17,6 +17,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "build:demo": "node scripts/build-demo.mjs",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run && node --test test/scripts/build-bundles.test.mjs",

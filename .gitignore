@@ -1,6 +1,7 @@
 node_modules/
 dist/
 dist-bundles/
+dist-demo/
 coverage/
 *.log
 .DS_Store

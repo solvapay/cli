@@ -143,6 +143,16 @@ The key is sent as the bearer token on `/v3/session/<id>` of the model API the m
 
 `OPPER_PAY_WITH=solvapay` makes that the default, so a plain `opper launch hermes` pays with SolvaPay; `OPPER_PAY_MERCHANT` is the default for `--merchant`.
 
+#### A single-file build that pays with SolvaPay
+
+`npm run build:demo` (needs [Bun](https://bun.sh)) compiles the CLI into one executable, `dist-demo/opper`, with those defaults set: it needs no Node, no checkout and no flags.
+
+```bash
+npm run build:demo                                   # SolvaPay's dev environment, merchant "opper"
+npm run build:demo -- --api https://api.solvapay.com/v1
+dist-demo/opper launch hermes
+```
+
 | Agent | Slug | How Opper plugs in |
 |-------|------|--------------------|
 | Claude Code | `claude` | `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` env vars |
