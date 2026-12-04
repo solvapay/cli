@@ -38,6 +38,16 @@ vi.mock("../../src/api/client.js", () => ({
   },
 }));
 
+const resolveAgentKeyMock = vi.fn();
+const spendSinceMock = vi.fn();
+const settledSpendMock = vi.fn();
+vi.mock("../../src/pay/solvapay.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../src/pay/solvapay.js")>(),
+  resolveAgentKey: resolveAgentKeyMock,
+  spendSince: spendSinceMock,
+  settledSpend: settledSpendMock,
+}));
+
 
 const { launchCommand } = await import("../../src/commands/launch.js");
 
@@ -76,6 +86,24 @@ describe("launchCommand", () => {
   it.each([["hermes","all"],["pi","models"]])("rejects unsupported catalog policy for %s before login",async(agent,modelKinds)=>{
     getAdapterMock.mockReturnValueOnce({...adapter,name:agent});
     await expect(launchCommand({agent,key:"missing",modelKinds})).rejects.toMatchObject({code:"INVALID_ARGUMENT"});
+    expect(loginMock).not.toHaveBeenCalled(); expect(adapter.spawn).not.toHaveBeenCalled();
+  });
+
+  it("pins --region eu to the region's default model, and passes an EU --model as it is", async () => {
+    await setSlot("default", { apiKey: "synthetic" });
+    adapter.detect.mockResolvedValue({ installed: true }); adapter.spawn.mockResolvedValue(0);
+    await launchCommand({ agent: "hermes", key: "default", region: "eu" });
+    expect(adapter.spawn.mock.calls[0]![1]).toMatchObject({ model: "vertexai/claude-sonnet-5-5-eu", modelOverride: "vertexai/claude-sonnet-5-5-eu" });
+    await launchCommand({ agent: "hermes", key: "default", region: "eu", model: "azure:eu/gpt-6.1-terra" });
+    expect(adapter.spawn.mock.calls[1]![1]).toMatchObject({ model: "azure:eu/gpt-6.1-terra" });
+  });
+
+  it.each([
+    [{ region: "us" }, /--region accepts eu/],
+    [{ region: "eu", model: "claude-sonnet-5" }, /--model claude-sonnet-5 is not hosted in the EU region/],
+    [{ region: "eu", model: "L3.1-70B-Euryale" }, /is not hosted in the EU region/],
+  ])("refuses %o before login or launch", async (opts, message) => {
+    await expect(launchCommand({ agent: "hermes", key: "missing", ...opts })).rejects.toThrow(message);
     expect(loginMock).not.toHaveBeenCalled(); expect(adapter.spawn).not.toHaveBeenCalled();
   });
 
@@ -432,5 +460,72 @@ describe("launchCommand", () => {
     await expect(
       launchCommand({ agent: "editor-only", key: "default" }),
     ).rejects.toMatchObject({ code: "AGENT_NOT_FOUND" });
+  });
+});
+
+describe("launchCommand --pay-with solvapay", () => {
+  const wallet = { providerRef: "prov_E4YWS8H8", merchantName: "Opper", agentRef: "agt_1", api: "https://solvapay.test/v1", agentKey: "agk_secret", savedAt: "" };
+  const spend = { calls: 2, spent: { amount: "0.0118", currency: "USD" }, agentRef: "agt_1", inFlight: 0 };
+
+  beforeEach(() => {
+    resolveAgentKeyMock.mockReset().mockResolvedValue(wallet);
+    spendSinceMock.mockReset().mockResolvedValue({ ...spend, calls: 0 });
+    settledSpendMock.mockReset().mockResolvedValue(spend);
+    delete process.env.OPPER_BASE_URL;
+    adapter.detect.mockReset().mockResolvedValue({ installed: true });
+    adapter.spawn.mockReset().mockResolvedValue(0);
+    loginMock.mockReset();
+    apiGetMock.mockClear();
+  });
+
+  it("launches on the wallet's agent key with no stored slot and no login, on the production host", async () => {
+    expect(await launchCommand({ agent: "hermes", key: "default", payWith: "solvapay" })).toBe(0);
+    expect(loginMock).not.toHaveBeenCalled();
+    expect(resolveAgentKeyMock).toHaveBeenCalledExactlyOnceWith({ merchant: "opper", client: "hermes", agentName: "Hermes Agent" });
+    const routing = adapter.spawn.mock.calls[0]![1];
+    expect(routing).toMatchObject({ apiKey: "agk_secret", apiBaseUrl: "https://api.opper.ai" });
+    expect(routing.baseUrl).toMatch(/^https:\/\/api\.opper\.ai\/v3\/session\/sess_/);
+    expect(routing).not.toHaveProperty("projectUuid");
+  });
+
+  it("takes the merchant and OPPER_BASE_URL as given, and checks the key before the agent starts", async () => {
+    process.env.OPPER_BASE_URL = "http://127.0.0.1:3040";
+    await launchCommand({ agent: "hermes", key: "default", payWith: "solvapay", merchant: "prov_E4YWS8H8" });
+    expect(resolveAgentKeyMock.mock.calls[0]![0]).toMatchObject({ merchant: "prov_E4YWS8H8" });
+    expect(adapter.spawn.mock.calls[0]![1].baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:3040\/v3\/session\//);
+    expect(spendSinceMock).toHaveBeenCalledOnce();
+    expect(spendSinceMock.mock.invocationCallOrder[0]).toBeLessThan(adapter.spawn.mock.invocationCallOrder[0]!);
+  });
+
+  it("does not start the agent when SolvaPay refuses the key", async () => {
+    spendSinceMock.mockRejectedValue(new Error("SolvaPay refused this machine's agent key"));
+    await expect(launchCommand({ agent: "hermes", key: "default", payWith: "solvapay" })).rejects.toThrow("refused");
+    expect(adapter.spawn).not.toHaveBeenCalled();
+  });
+
+  it("prints the session's spend from SolvaPay instead of Opper's usage analytics", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    vi.useFakeTimers();
+    try {
+      adapter.spawn.mockImplementation(async () => { vi.advanceTimersByTime(2000); return 0; });
+      await launchCommand({ agent: "hermes", key: "default", payWith: "solvapay" });
+    } finally { vi.useRealTimers(); }
+    expect(apiGetMock).not.toHaveBeenCalled();
+    expect(settledSpendMock).toHaveBeenCalledOnce();
+    const written = stderr.mock.calls.map((c) => String(c[0])).join("");
+    stderr.mockRestore();
+    expect(written).toContain("SolvaPay, agent agt_1 at Opper");
+    expect(written).toContain("0.0118 USD");
+  });
+
+  it.each([
+    [{ payWith: "stripe" }, "--pay-with accepts solvapay"],
+    [{ merchant: "opper" }, "--merchant goes with --pay-with solvapay"],
+    [{ payWith: "solvapay", projectUuid: "11111111-1111-4111-8111-111111111111" }, "cannot be combined"],
+  ])("rejects %j before anything is asked", async (options, message) => {
+    await expect(launchCommand({ agent: "hermes", key: "default", ...options })).rejects.toMatchObject({ code: "INVALID_ARGUMENT", message: expect.stringContaining(message) });
+    expect(resolveAgentKeyMock).not.toHaveBeenCalled();
+    expect(loginMock).not.toHaveBeenCalled();
+    expect(adapter.spawn).not.toHaveBeenCalled();
   });
 });

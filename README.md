@@ -119,6 +119,7 @@ opper launch copilot             # native picker, /opper-login, /opper-usage
 opper launch opencode            # OpenAI Chat Completions shape → /v3/session/<id>/chat/completions
 opper launch codex               # OpenAI Responses shape → /v3/session/<id>/responses
 opper launch hermes              # OpenAI Chat Completions shape → /v3/session/<id>/chat/completions
+opper launch openbot             # Anthropic Messages shape → /v3/session/<id>/v1/messages (OpenBot in Docker)
 opper launch openclaw            # OpenAI Chat Completions shape → /v3/session/<id>/chat/completions (background gateway)
 opper launch pi                  # OpenAI Chat Completions shape → /v3/session/<id>/chat/completions
 
@@ -127,6 +128,35 @@ opper launch pi                  # OpenAI Chat Completions shape → /v3/session
 opper launch pi -p "summarise this PR"
 opper launch claude --resume
 ```
+
+### OpenBot
+
+`opper launch openbot` runs [CopilotKit's OpenBot](https://github.com/CopilotKit/OpenBot) (v1.2.3, pinned by digest; `OPPER_OPENBOT_IMAGE` runs another) in Docker on `127.0.0.1:3001`, its Anthropic provider pointed at the launch's session address for every Bot and the router. It needs Docker running and CopilotKit Intelligence: local (`npx copilotkit@latest local connect` writes `.env` in the current folder) or managed (`INTELLIGENCE_API_URL`, `INTELLIGENCE_GATEWAY_WS_URL`, `CPK_INTELLIGENCE_API_KEY`). The key reaches the container by name only. OpenBot's two database keys are made once per Docker volume and kept in `~/.opper/openbot/<volume>.json` (mode 600). Once OpenBot answers, the browser opens signed in. Ctrl-C stops the container and prints the summary.
+
+```bash
+opper launch openbot                           # port 3001, volume opper-openbot-data
+opper launch openbot --port 3105 --data demo --no-browser
+```
+
+### Regions
+
+`--region eu` launches any agent on a model Opper hosts in the EU: `vertexai/claude-sonnet-5-5-eu` unless `--model` names another, which must end in `-eu` or carry an `:eu` provider tag. The CLI choosing the model is a convenience; a key that must stay in a region needs the API it calls to refuse other models.
+
+```bash
+opper launch openbot --region eu
+opper launch openbot --pay-with solvapay --region eu
+```
+
+### Pay with SolvaPay (no Opper account)
+
+`opper launch <agent> --pay-with solvapay` pays for the launch with a [SolvaPay](https://solvapay.com) agent key instead of an Opper key: no `opper login`, no Opper billing. The first launch prints a link; the key's owner opens it on any device, sets a monthly budget for this agent and approves with a passkey. The key is then kept at `~/.solvapay/agents/<providerRef>.json` (mode 600, the same place `npx solvapay launch` keeps it) and later launches start straight away. Every model call is decided and settled per call by SolvaPay, against the owner's budget, with the owner asked past it; the exit summary reads the session's spend from SolvaPay.
+
+```bash
+opper launch hermes --pay-with solvapay                       # Opper as listed in SolvaPay's catalog
+opper launch claude --pay-with solvapay --merchant prov_…     # the merchant by its reference
+```
+
+The key is sent as the bearer token on `/v3/session/<id>` (or `OPPER_BASE_URL`), so the API host has to accept SolvaPay agent keys. `--pay-with` cannot be combined with `--proxy` or `--project-uuid`: the key is the credential. `SOLVAPAY_API` points the connect step at another SolvaPay environment; `SOLVAPAY_HOME` moves the key store.
 
 | Agent | Slug | How Opper plugs in |
 |-------|------|--------------------|

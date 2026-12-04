@@ -4,13 +4,23 @@ import { getSlot, isSlotExpired } from "../auth/config.js";
 import { loginCommand } from "./login.js";
 import { OpperError } from "../errors.js";
 import { brand } from "../ui/colors.js";
-import { DEFAULT_MODELS } from "../config/models.js";
+import { DEFAULT_MODELS, REGION_DEFAULT_MODELS, isLaunchRegion, isRegionModel } from "../config/models.js";
 import { OpperApi } from "../api/client.js";
 import { resolveApiContext, validateProjectUuid, type ApiContext } from "../api/resolve.js";
 import type { OpperRouting, SpawnOptions } from "../agents/types.js";
 import { formatSessionSummary, type ModelUsage } from "./launch-summary.js";
 import { newSessionId, buildSessionBaseUrl } from "../util/session-url.js";
 import { prepareDesktopProxy, desktopOpenCommand, validateDesktopRoutingOptions } from "./desktop.js";
+import { OPPER_HOST } from "../config/endpoints.js";
+import {
+  DEFAULT_MERCHANT,
+  formatSolvapaySummary,
+  resolveAgentKey,
+  settledSpend,
+  spendSince,
+  solvapayHome,
+  type SavedAgentKey,
+} from "../pay/solvapay.js";
 
 const TRACES_URL = "https://platform.opper.ai/traces";
 
@@ -28,7 +38,22 @@ export interface LaunchOptions {
   proxy?: boolean;
   stateDir?: string;
   open?: boolean;
+  /**
+   * Pay for the launch from a wallet that holds an agent key for Opper
+   * instead of an Opper key: no Opper login, no Opper billing. The key is
+   * sent as the bearer token, so the API host must accept it.
+   */
+  payWith?: string;
+  /** With `payWith`: the merchant in the wallet's catalog that serves Opper's API. */
+  merchant?: string;
+  /**
+   * Pin the launch to models hosted in a region (`eu`): its default model
+   * when `--model` is not given, and an explicit `--model` must be one.
+   */
+  region?: string;
 }
+
+export const WALLETS = ["solvapay"] as const;
 
 export async function launchCommand(opts: LaunchOptions): Promise<number> {
   if (opts.projectUuid !== undefined) validateProjectUuid(opts.projectUuid);
@@ -47,6 +72,28 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
     throw new OpperError("INVALID_ARGUMENT", "--model-kinds accepts pools,routes or all and is supported for codex, codex-desktop, claude-desktop, opencode and pi.");
   }
   validateDesktopRoutingOptions(adapter.name, opts);
+  if (opts.payWith !== undefined && !(WALLETS as readonly string[]).includes(opts.payWith)) {
+    throw new OpperError("INVALID_ARGUMENT", `--pay-with accepts ${WALLETS.join(", ")} (got "${opts.payWith}").`);
+  }
+  if (opts.merchant !== undefined && opts.payWith === undefined) {
+    throw new OpperError("INVALID_ARGUMENT", "--merchant goes with --pay-with solvapay.");
+  }
+  if (opts.payWith !== undefined && (opts.proxy || opts.projectUuid !== undefined)) {
+    throw new OpperError("INVALID_ARGUMENT", "--pay-with cannot be combined with --proxy or --project-uuid: the wallet's key is the credential.");
+  }
+  if (opts.region !== undefined) {
+    if (!isLaunchRegion(opts.region)) {
+      throw new OpperError("INVALID_ARGUMENT", `--region accepts ${Object.keys(REGION_DEFAULT_MODELS).join(", ")} (got "${opts.region}").`);
+    }
+    if (opts.model !== undefined && !isRegionModel(opts.model, opts.region)) {
+      throw new OpperError(
+        "INVALID_ARGUMENT",
+        `--model ${opts.model} is not hosted in the ${opts.region.toUpperCase()} region.`,
+        `Pick a model ending in -${opts.region}, such as ${REGION_DEFAULT_MODELS[opts.region]}, or leave --model out.`,
+      );
+    }
+  }
+  const model = opts.model ?? (opts.region !== undefined && isLaunchRegion(opts.region) ? REGION_DEFAULT_MODELS[opts.region] : undefined);
   if (!isLaunchable(adapter)) {
     throw new OpperError(
       "AGENT_NOT_FOUND",
@@ -54,16 +101,26 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
       `Configure it via the agents menu (\`opper\` → Agents → ${adapter.displayName}).`,
     );
   }
-  if (opts.model && !adapterSupportsModel(adapter, opts.model)) {
+  if (model && !adapterSupportsModel(adapter, model)) {
     throw new OpperError(
       "INVALID_ARGUMENT",
-      `${adapter.displayName} does not support model "${opts.model}"`,
+      `${adapter.displayName} does not support model "${model}"`,
       adapter.modelSupportHint,
     );
   }
 
-  let slot = process.env.OPPER_API_KEY ? null : await getSlot(opts.key);
-  if (!process.env.OPPER_API_KEY && (!slot || isSlotExpired(slot))) {
+  // A wallet's agent key replaces the stored Opper credential and its login.
+  let wallet: SavedAgentKey | undefined;
+  if (opts.payWith === "solvapay") {
+    wallet = await resolveAgentKey({
+      merchant: opts.merchant ?? DEFAULT_MERCHANT,
+      client: adapter.name,
+      agentName: adapter.displayName,
+    });
+  }
+
+  let slot = wallet || process.env.OPPER_API_KEY ? null : await getSlot(opts.key);
+  if (!wallet && !process.env.OPPER_API_KEY && (!slot || isSlotExpired(slot))) {
     await loginCommand({ key: opts.key });
     slot = await getSlot(opts.key);
     if (!slot) {
@@ -102,7 +159,13 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
     await adapter.install();
   }
 
-  const apiContext = await resolveApiContext(opts.key, { projectUuid: opts.projectUuid });
+  // A wallet's key goes to the production host, or OPPER_BASE_URL as given; it has no project.
+  const apiContext: ApiContext = wallet
+    ? { apiKey: wallet.agentKey, baseUrl: process.env.OPPER_BASE_URL ?? OPPER_HOST }
+    : await resolveApiContext(opts.key, { projectUuid: opts.projectUuid });
+  // Said here, not inside the agent, when the owner revoked the key.
+  const startedAt = new Date();
+  if (wallet) await spendSince(fetch, wallet, startedAt.toISOString(), solvapayHome());
   const desktop = opts.proxy ? await prepareDesktopProxy({ key: opts.key,
     ...(opts.stateDir !== undefined ? { stateDir: opts.stateDir } : {}),
     ...(opts.projectUuid !== undefined ? { projectUuid: opts.projectUuid } : {}),
@@ -119,8 +182,8 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
     baseUrl,
     apiKey: apiContext.apiKey,
     ...(apiContext.projectUuid ? { projectUuid: apiContext.projectUuid } : {}),
-    model: opts.model ?? DEFAULT_MODELS.opus,
-    ...(opts.model ? { modelOverride: opts.model } : {}),
+    model: model ?? DEFAULT_MODELS.opus,
+    ...(model ? { modelOverride: model } : {}),
     ...(opts.modelKinds === "all" || opts.modelKinds === "pools,routes" ? { modelKinds: opts.modelKinds } : {}),
     compatShape: "openai",
   };
@@ -138,7 +201,6 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
     return [sig, h] as const;
   });
 
-  const startedAt = new Date();
   let code: number;
   const spawnOpts: SpawnOptions = {
     ...(opts.configScope ? { configScope: opts.configScope } : {}),
@@ -164,17 +226,29 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
   // change the agent's exit code on a summary error.
   try {
     if (adapter.launchesInBackground) return code;
-    await printSessionSummary({
-      apiContext,
-      sessionId,
-      startedAt,
-      endedAt,
-    });
+    if (wallet) {
+      await printSolvapaySummary({ wallet, startedAt, endedAt });
+    } else {
+      await printSessionSummary({
+        apiContext,
+        sessionId,
+        startedAt,
+        endedAt,
+      });
+    }
   } catch {
     /* swallow */
   }
 
   return code;
+}
+
+/** The session's spend as SolvaPay settled it: Opper's usage analytics belong to an Opper account, not to the agent. */
+async function printSolvapaySummary(opts: { wallet: SavedAgentKey; startedAt: Date; endedAt: Date }): Promise<void> {
+  const durationMs = Math.max(0, opts.endedAt.getTime() - opts.startedAt.getTime());
+  if (durationMs < 1500) return;
+  const spend = await settledSpend({}, opts.wallet, opts.startedAt.toISOString());
+  process.stderr.write(formatSolvapaySummary({ durationMs, spend, merchantName: opts.wallet.merchantName }));
 }
 
 interface SummaryOptions {
