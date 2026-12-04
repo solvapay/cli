@@ -4,7 +4,7 @@ import { getSlot, isSlotExpired } from "../auth/config.js";
 import { loginCommand } from "./login.js";
 import { OpperError } from "../errors.js";
 import { brand } from "../ui/colors.js";
-import { DEFAULT_MODELS } from "../config/models.js";
+import { DEFAULT_MODELS, REGION_DEFAULT_MODELS, isLaunchRegion, isRegionModel } from "../config/models.js";
 import { OpperApi } from "../api/client.js";
 import { resolveApiContext, validateProjectUuid, type ApiContext } from "../api/resolve.js";
 import type { OpperRouting, SpawnOptions } from "../agents/types.js";
@@ -46,6 +46,11 @@ export interface LaunchOptions {
   payWith?: string;
   /** With `payWith`: the merchant in the wallet's catalog that serves Opper's API. */
   merchant?: string;
+  /**
+   * Pin the launch to models hosted in a region (`eu`): its default model
+   * when `--model` is not given, and an explicit `--model` must be one.
+   */
+  region?: string;
 }
 
 export const WALLETS = ["solvapay"] as const;
@@ -76,6 +81,19 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
   if (opts.payWith !== undefined && (opts.proxy || opts.projectUuid !== undefined)) {
     throw new OpperError("INVALID_ARGUMENT", "--pay-with cannot be combined with --proxy or --project-uuid: the wallet's key is the credential.");
   }
+  if (opts.region !== undefined) {
+    if (!isLaunchRegion(opts.region)) {
+      throw new OpperError("INVALID_ARGUMENT", `--region accepts ${Object.keys(REGION_DEFAULT_MODELS).join(", ")} (got "${opts.region}").`);
+    }
+    if (opts.model !== undefined && !isRegionModel(opts.model, opts.region)) {
+      throw new OpperError(
+        "INVALID_ARGUMENT",
+        `--model ${opts.model} is not hosted in the ${opts.region.toUpperCase()} region.`,
+        `Pick a model ending in -${opts.region}, such as ${REGION_DEFAULT_MODELS[opts.region]}, or leave --model out.`,
+      );
+    }
+  }
+  const model = opts.model ?? (opts.region !== undefined && isLaunchRegion(opts.region) ? REGION_DEFAULT_MODELS[opts.region] : undefined);
   if (!isLaunchable(adapter)) {
     throw new OpperError(
       "AGENT_NOT_FOUND",
@@ -83,10 +101,10 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
       `Configure it via the agents menu (\`opper\` → Agents → ${adapter.displayName}).`,
     );
   }
-  if (opts.model && !adapterSupportsModel(adapter, opts.model)) {
+  if (model && !adapterSupportsModel(adapter, model)) {
     throw new OpperError(
       "INVALID_ARGUMENT",
-      `${adapter.displayName} does not support model "${opts.model}"`,
+      `${adapter.displayName} does not support model "${model}"`,
       adapter.modelSupportHint,
     );
   }
@@ -164,8 +182,8 @@ export async function launchCommand(opts: LaunchOptions): Promise<number> {
     baseUrl,
     apiKey: apiContext.apiKey,
     ...(apiContext.projectUuid ? { projectUuid: apiContext.projectUuid } : {}),
-    model: opts.model ?? DEFAULT_MODELS.opus,
-    ...(opts.model ? { modelOverride: opts.model } : {}),
+    model: model ?? DEFAULT_MODELS.opus,
+    ...(model ? { modelOverride: model } : {}),
     ...(opts.modelKinds === "all" || opts.modelKinds === "pools,routes" ? { modelKinds: opts.modelKinds } : {}),
     compatShape: "openai",
   };

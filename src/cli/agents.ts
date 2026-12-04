@@ -94,6 +94,10 @@ const register: RegisterFn = (program, ctx) => {
       "--merchant <name>",
       "with --pay-with solvapay: Opper as listed in SolvaPay's catalog, by launch name or prov_… reference (default: opper)",
     )
+    .option(
+      "--region <region>",
+      "use models hosted in this region (eu): the region's default model unless --model names one there",
+    )
     .option("--proxy", "use the local desktop session proxy (codex-desktop or claude-desktop)")
     .option("--state-dir <path>", "local proxy state directory (requires --proxy)")
     .option("--no-open", "print the session picker link without opening a browser (requires --proxy)")
@@ -125,6 +129,7 @@ const register: RegisterFn = (program, ctx) => {
           open?: boolean;
           payWith?: string;
           merchant?: string;
+          region?: string;
         },
         cmd,
       ) => {
@@ -142,6 +147,7 @@ const register: RegisterFn = (program, ctx) => {
           ...(cmdOpts.install ? { install: true } : {}),
           ...(cmdOpts.payWith !== undefined ? { payWith: cmdOpts.payWith } : {}),
           ...(cmdOpts.merchant !== undefined ? { merchant: cmdOpts.merchant } : {}),
+          ...(cmdOpts.region !== undefined ? { region: cmdOpts.region } : {}),
           ...(cmdOpts.project ? { configScope: "project" as const } : {}),
           ...(cmdOpts.tag && Object.keys(cmdOpts.tag).length > 0
             ? { tags: cmdOpts.tag }

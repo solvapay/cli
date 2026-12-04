@@ -119,6 +119,7 @@ opper launch copilot             # native picker, /opper-login, /opper-usage
 opper launch opencode            # OpenAI Chat Completions shape → /v3/session/<id>/chat/completions
 opper launch codex               # OpenAI Responses shape → /v3/session/<id>/responses
 opper launch hermes              # OpenAI Chat Completions shape → /v3/session/<id>/chat/completions
+opper launch openbot             # Anthropic Messages shape → /v3/session/<id>/v1/messages (OpenBot in Docker)
 opper launch openclaw            # OpenAI Chat Completions shape → /v3/session/<id>/chat/completions (background gateway)
 opper launch pi                  # OpenAI Chat Completions shape → /v3/session/<id>/chat/completions
 
@@ -126,6 +127,24 @@ opper launch pi                  # OpenAI Chat Completions shape → /v3/session
 # scripting / cron with non-interactive flags.
 opper launch pi -p "summarise this PR"
 opper launch claude --resume
+```
+
+### OpenBot
+
+`opper launch openbot` runs [CopilotKit's OpenBot](https://github.com/CopilotKit/OpenBot) (v1.2.3, pinned by digest; `OPPER_OPENBOT_IMAGE` runs another) in Docker on `127.0.0.1:3001`, its Anthropic provider pointed at the launch's session address for every Bot and the router. It needs Docker running and CopilotKit Intelligence: local (`npx copilotkit@latest local connect` writes `.env` in the current folder) or managed (`INTELLIGENCE_API_URL`, `INTELLIGENCE_GATEWAY_WS_URL`, `CPK_INTELLIGENCE_API_KEY`). The key reaches the container by name only. OpenBot's two database keys are made once per Docker volume and kept in `~/.opper/openbot/<volume>.json` (mode 600). Once OpenBot answers, the browser opens signed in. Ctrl-C stops the container and prints the summary.
+
+```bash
+opper launch openbot                           # port 3001, volume opper-openbot-data
+opper launch openbot --port 3105 --data demo --no-browser
+```
+
+### Regions
+
+`--region eu` launches any agent on a model Opper hosts in the EU: `vertexai/claude-sonnet-5-5-eu` unless `--model` names another, which must end in `-eu` or carry an `:eu` provider tag. The CLI choosing the model is a convenience; a key that must stay in a region needs the API it calls to refuse other models.
+
+```bash
+opper launch openbot --region eu
+opper launch openbot --pay-with solvapay --region eu
 ```
 
 ### Pay with SolvaPay (no Opper account)
